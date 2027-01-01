@@ -32,19 +32,24 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const responsesWSEventTypeResponseCreate = "response.create"
-const responsesWSWriteTimeout = 30 * time.Second
+const (
+	responsesWSEventTypeResponseCreate    = "response.create"
+	responsesWSEventTypeResponseInterrupt = "response.interrupt"
+	responsesWSInterruptFailed            = "response.interrupt.failed"
+	responsesWSWriteTimeout               = 30 * time.Second
+)
 
 // ResponsesWSRequestRunner executes the existing authentication and rate-limit
 // middleware around one complete request, without a second HTTP connection.
 type ResponsesWSRequestRunner func(*http.Request, string, func(*gin.Context) *types.NewAPIError) *types.NewAPIError
 
 type responsesWSCreateEvent struct {
-	Type     string            `json:"type"`
-	EventID  string            `json:"event_id,omitempty"`
-	StreamID common.RawMessage `json:"stream_id,omitempty"`
-	Generate common.RawMessage `json:"generate,omitempty"`
-	Request  common.RawMessage `json:"response,omitempty"`
+	Type       string            `json:"type"`
+	EventID    string            `json:"event_id,omitempty"`
+	ResponseID common.RawMessage `json:"response_id,omitempty"`
+	StreamID   common.RawMessage `json:"stream_id,omitempty"`
+	Generate   common.RawMessage `json:"generate,omitempty"`
+	Request    common.RawMessage `json:"response,omitempty"`
 }
 
 type responsesWSCreateRequest struct {
@@ -69,11 +74,12 @@ type responsesWSMessage struct {
 	err  error
 }
 
-// responsesWSControl is a client control event (response.cancel) whose
+// responsesWSControl is a client control event whose
 // envelope the read loop already parsed.
 type responsesWSControl struct {
-	body              []byte
-	eventID, streamID string
+	body                []byte
+	eventID, streamID   string
+	interruptResponseID string
 }
 
 // Only the request worker reads or changes billing state. Socket readers pass
@@ -153,20 +159,27 @@ func ResponsesWebSocketHelper(c *gin.Context, client *websocket.Conn, runner Res
 			continue
 		}
 		if eventType != responsesWSEventTypeResponseCreate {
-			// Controls are owned by the active request too. In particular a cancel
-			// arriving during authentication must not precede its upstream create.
-			state := s.getCurrent()
-			if eventType != "response.cancel" || state == nil {
+			control := responsesWSControl{body: message, eventID: envelope.EventID, streamID: streamID}
+			switch eventType {
+			case responsesWSEventTypeResponseInterrupt:
+				if err := common.Unmarshal(envelope.ResponseID, &control.interruptResponseID); err != nil || strings.TrimSpace(control.interruptResponseID) == "" {
+					s.sendError(envelope.EventID, streamID, newResponsesWSInvalidRequestError(errors.New("response_id is required for response.interrupt")))
+					continue
+				}
+			case "response.cancel":
+			default:
 				s.sendError(envelope.EventID, streamID, newResponsesWSInvalidRequestError(fmt.Errorf("unsupported websocket event %q", eventType)))
 				continue
 			}
-			select {
-			case state.controls <- responsesWSControl{body: message, eventID: envelope.EventID, streamID: streamID}:
-			case <-state.done:
-			case <-s.ctx.Done():
-				return nil
-			default:
+			active, queued := s.queueControl(control)
+			switch {
+			case queued:
+			case active:
 				s.sendError(envelope.EventID, streamID, newResponsesWSInvalidRequestError(errors.New("a response control event is already pending")))
+			case control.interruptResponseID != "":
+				s.sendInterruptFailure(control.interruptResponseID)
+			default:
+				s.sendError(envelope.EventID, streamID, newResponsesWSInvalidRequestError(fmt.Errorf("unsupported websocket event %q", eventType)))
 			}
 			continue
 		}
@@ -204,10 +217,19 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 		s.clientWriteMu.Lock()
 		s.stateMu.Lock()
 		if outgoing != nil {
-			if err := s.client.SetWriteDeadline(s.clientWriteBudget.Deadline(time.Now(), len(outgoing.body))); err != nil {
+			if err := s.writeClientLocked(outgoing.kind, outgoing.body); err != nil {
 				state.closeCode = websocket.CloseInternalServerErr
-			} else if err := s.client.WriteMessage(outgoing.kind, outgoing.body); err != nil {
-				state.closeCode = websocket.CloseInternalServerErr
+			}
+		}
+		if state.closeCode == 0 {
+			select {
+			case control := <-state.controls:
+				if control.interruptResponseID != "" {
+					if err := s.writeClientLocked(websocket.TextMessage, responsesWSInterruptFailure(control.interruptResponseID)); err != nil {
+						state.closeCode = websocket.CloseInternalServerErr
+					}
+				}
+			default:
 			}
 		}
 		if state.closeCode != 0 {
@@ -383,7 +405,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	defer idle.Stop()
 	accepted := false
 	var pendingControl []byte
-	var sentControl []byte
+	var sentControl responsesWSControl
 	var responseID string
 	for {
 		select {
@@ -395,12 +417,26 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				ConsumeResponsesQuota(c, info, accumulator.Finish())
 				return nil
 			}
-			info.SetFirstResponseTime()
 			var event struct {
 				dto.ResponsesStreamResponse
-				StreamID string `json:"stream_id"`
+				StreamID   string `json:"stream_id"`
+				ResponseID string `json:"response_id"`
 			}
-			if err := common.Unmarshal(incoming.body, &event); err != nil {
+			decodeErr := common.Unmarshal(incoming.body, &event)
+			if decodeErr == nil && (event.Type == "response.interrupt.accepted" || event.Type == responsesWSInterruptFailed) {
+				if sentControl.interruptResponseID == "" || event.ResponseID != sentControl.interruptResponseID {
+					continue
+				}
+				if event.Type == responsesWSInterruptFailed {
+					sentControl = responsesWSControl{}
+				}
+				if err := s.writeClient(incoming.kind, incoming.body); err != nil {
+					s.shutdown(websocket.CloseInternalServerErr, "")
+				}
+				continue
+			}
+			info.SetFirstResponseTime()
+			if decodeErr != nil {
 				info.StreamStatus.RecordError("invalid upstream websocket event")
 			} else {
 				if event.Type != "error" && event.StreamID != "" && event.StreamID != create.StreamID {
@@ -420,14 +456,16 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					if rejection.ResponseID != "" && rejection.ResponseID == s.lastResponseID {
 						continue
 					}
-					terminal, ambiguous, controlError := responsesWSErrorEndsRequest(rejection, create.StreamID, responseID, sentControl)
+					terminal, ambiguous, controlError := responsesWSErrorEndsRequest(rejection, create.StreamID, responseID, sentControl.body)
 					if !terminal {
-						if err := s.writeClient(incoming.kind, incoming.body); err != nil {
+						if controlError && sentControl.interruptResponseID != "" {
+							s.sendInterruptFailure(sentControl.interruptResponseID)
+						} else if err := s.writeClient(incoming.kind, incoming.body); err != nil {
 							s.shutdown(websocket.CloseInternalServerErr, "")
 						}
 						// Only a control error in this stream resolves its pending control.
 						if controlError {
-							sentControl = nil
+							sentControl = responsesWSControl{}
 						}
 						continue
 					}
@@ -489,11 +527,15 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				if err := s.writeTarget(websocket.TextMessage, pendingControl); err != nil {
 					s.shutdown(websocket.CloseInternalServerErr, "")
 				}
-				sentControl = pendingControl
+				sentControl = responsesWSControl{body: pendingControl}
 				pendingControl = nil
 			}
 		case control := <-state.controls:
-			if pendingControl != nil || sentControl != nil {
+			if control.interruptResponseID != "" && control.interruptResponseID != responseID {
+				s.sendInterruptFailure(control.interruptResponseID)
+				continue
+			}
+			if pendingControl != nil || sentControl.body != nil {
 				s.sendError(control.eventID, control.streamID, newResponsesWSInvalidRequestError(errors.New("a response control event is already pending")))
 				continue
 			}
@@ -504,7 +546,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			if err := s.writeTarget(websocket.TextMessage, control.body); err != nil {
 				s.shutdown(websocket.CloseInternalServerErr, "")
 			}
-			sentControl = control.body
+			sentControl = control
 		case <-idle.C:
 			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, context.DeadlineExceeded)
 			state.closeCode, state.closeReason = websocket.CloseInternalServerErr, "upstream response timed out"
@@ -677,6 +719,20 @@ func (s *responsesWSSession) getCurrent() *responsesWSCallState {
 	return s.current
 }
 
+func (s *responsesWSSession) queueControl(control responsesWSControl) (active, queued bool) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.current == nil {
+		return false, false
+	}
+	select {
+	case s.current.controls <- control:
+		return true, true
+	default:
+		return true, false
+	}
+}
+
 func (s *responsesWSSession) tryReserveCurrent(state *responsesWSCallState) bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
@@ -721,10 +777,25 @@ func (s *responsesWSSession) writeTarget(kind int, message []byte) error {
 func (s *responsesWSSession) writeClient(kind int, message []byte) error {
 	s.clientWriteMu.Lock()
 	defer s.clientWriteMu.Unlock()
+	return s.writeClientLocked(kind, message)
+}
+
+func (s *responsesWSSession) writeClientLocked(kind int, message []byte) error {
 	if err := s.client.SetWriteDeadline(s.clientWriteBudget.Deadline(time.Now(), len(message))); err != nil {
 		return err
 	}
 	return s.client.WriteMessage(kind, message)
+}
+
+func responsesWSInterruptFailure(responseID string) []byte {
+	payload, _ := common.Marshal(map[string]string{"type": responsesWSInterruptFailed, "response_id": responseID})
+	return payload
+}
+
+func (s *responsesWSSession) sendInterruptFailure(responseID string) {
+	if err := s.writeClient(websocket.TextMessage, responsesWSInterruptFailure(responseID)); err != nil {
+		s.shutdown(websocket.CloseInternalServerErr, "")
+	}
 }
 
 func (s *responsesWSSession) sendError(eventID, streamID string, apiErr *types.NewAPIError) {

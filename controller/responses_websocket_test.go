@@ -646,6 +646,62 @@ func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
 
 // Both transports must reach the same upstream target with the same
 // credential placement and settle identically for every supported channel type.
+func TestResponsesWebSocketInterruptKeepsConnection(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	const (
+		interrupt = `{"type":"response.interrupt","response_id":"first","mode":"discard_partial_items"}`
+		accepted  = `{"type":"response.interrupt.accepted","response_id":"first"}`
+		created   = `{"type":"response.created","response":{"id":"first","status":"in_progress"}}`
+		firstDone = `{"type":"response.completed","response":{"id":"first","status":"completed","usage":{"input_tokens":1000,"output_tokens":1,"total_tokens":1001}}}`
+		nextDone  = `{"type":"response.completed","response":{"id":"next","status":"completed","usage":{"input_tokens":1000,"output_tokens":2,"total_tokens":1002}}}`
+	)
+	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
+		_, first, err := ws.ReadMessage()
+		if !assert.NoError(t, err) || !assert.Contains(t, string(first), `"type":"response.create"`) {
+			return
+		}
+		if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(created))) {
+			return
+		}
+		_, control, err := ws.ReadMessage()
+		if !assert.NoError(t, err) || !assert.Equal(t, interrupt, string(control)) {
+			return
+		}
+		for _, event := range []string{accepted, firstDone} {
+			if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(event))) {
+				return
+			}
+		}
+		_, next, err := ws.ReadMessage()
+		if !assert.NoError(t, err) || !assert.Contains(t, string(next), `"previous_response_id":"first"`) {
+			return
+		}
+		for _, event := range []string{accepted, nextDone} {
+			if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(event))) {
+				return
+			}
+		}
+		_, _, _ = ws.ReadMessage()
+	})
+
+	require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"first"}`)))
+	require.Equal(t, "response.created", readResponsesWSTestEvent(t, fixture.client)["type"])
+	require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(interrupt)))
+	require.Equal(t, "response.interrupt.accepted", readResponsesWSTestEvent(t, fixture.client)["type"])
+	require.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
+
+	require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(interrupt)))
+	late := readResponsesWSTestEvent(t, fixture.client)
+	assert.Equal(t, "response.interrupt.failed", late["type"])
+	assert.Equal(t, "first", late["response_id"])
+	require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"next","previous_response_id":"first"}`)))
+	require.Equal(t, "response.completed", readResponsesWSTestEvent(t, fixture.client)["type"])
+
+	fixture.closeAndWait(t)
+	assert.EqualValues(t, 1, fixture.connections.Load())
+	assertResponsesWSAccounting(t, fixture, []int{1000, 1000})
+}
+
 func TestResponsesWebSocketDialsNativeResponsesChannelTypes(t *testing.T) {
 	type upstreamTarget struct {
 		Path, Authorization, QueryKey string
